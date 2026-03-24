@@ -1,0 +1,26 @@
+# Example Helm values file for a service
+# Located in your gitops-deploy repo at: dev/api/values.yaml
+# The buildspec updates image.tag (prod) or podAnnotations.deployment (dev)
+
+api:
+  replicaCount: 2
+  image:
+    repository: api
+    pullPolicy: Always
+    tag: development
+  registry: 111111111111.dkr.ecr.us-east-1.amazonaws.com
+  labels:
+    component: api
+  podAnnotations:
+    deployment: "1234567890"  # Updated by CodeBuild on dev deploys
+  envVars:
+    - name: NODE_ENV
+      value: development
+    - name: PORT
+      value: "5000"
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 1Gi

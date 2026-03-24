@@ -1,0 +1,46 @@
+# =============================================================================
+# Build Configuration
+# =============================================================================
+# Central configuration mapping apps to their Dockerfiles and base images.
+# The buildspec reads this file to determine which Dockerfile to use for
+# each service, enabling config-driven builds without modifying the buildspec.
+#
+# To roll out a new Dockerfile version:
+#   1. Create dockerfiles/<template>/v2.Dockerfile
+#   2. Update one app's template_version to v2
+#   3. Test the build, then roll out to remaining apps
+# =============================================================================
+
+ecr_registry: "000000000000.dkr.ecr.us-east-1.amazonaws.com"
+
+# Base images - built separately, shared across apps
+base_images:
+  node-22:
+    version: "1.0.0"
+  node-20:
+    version: "1.0.0"
+
+# Dockerfile template directories
+templates:
+  backend: dockerfiles/backend
+  nextjs: dockerfiles/nextjs
+
+# Application mappings
+apps:
+  app-api:
+    template: backend
+    template_version: v1
+    base: node-22
+    repo: your-org/app-api
+
+  app-web:
+    template: nextjs
+    template_version: v1
+    base: node-22
+    repo: your-org/app-web
+
+  app-admin:
+    template: nextjs
+    template_version: v1
+    base: node-22
+    repo: your-org/app-admin

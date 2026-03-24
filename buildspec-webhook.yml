@@ -1,0 +1,303 @@
+# =============================================================================
+# CodeBuild GitOps Buildspec
+# =============================================================================
+# Webhook-triggered pipeline: Build -> ECR Push -> GitOps Deploy
+#
+# Dev flow (push to development):
+#   Build image -> Push to dev ECR -> Update deployment timestamp in
+#   gitops repo -> ArgoCD auto-syncs
+#
+# Prod flow (push to main):
+#   Build image -> Push to prod ECR -> Create PR in gitops repo with
+#   new image tag -> Team reviews and merges -> ArgoCD syncs
+#
+# Requirements:
+#   - CodeBuild project with SERVICE_NAME env var
+#   - Secondary source INFRA_IMAGES pointing to this repo
+#   - Cross-account ECR push roles (DEV_PUSH_ROLE, PROD_PUSH_ROLE)
+#   - GitHub App credentials in Secrets Manager (codebuild/github-app)
+#   - yq and jq available (installed in INSTALL phase)
+# =============================================================================
+
+version: 0.2
+env:
+  shell: bash
+  variables:
+    # Override these in your CodeBuild project environment variables
+    REGISTRY_SHARED: "000000000000.dkr.ecr.us-east-1.amazonaws.com"
+    REGISTRY_DEV: "111111111111.dkr.ecr.us-east-1.amazonaws.com"
+    REGISTRY_PROD: "222222222222.dkr.ecr.us-east-1.amazonaws.com"
+
+phases:
+  install:
+    commands:
+      - |
+        if ! command -v yq &> /dev/null; then
+          wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_arm64
+          chmod +x /usr/local/bin/yq
+        fi
+
+  pre_build:
+    commands:
+      - set -euo pipefail
+
+      # -- Resolve branch name from webhook --
+      - |
+        BRANCH_NAME="${CODEBUILD_WEBHOOK_HEAD_REF#refs/heads/}"
+        if [[ -z "$BRANCH_NAME" ]]; then
+          BRANCH_NAME="${CODEBUILD_SOURCE_VERSION:-}"
+          echo "No webhook ref, using source version: $BRANCH_NAME"
+        fi
+        echo "Branch: $BRANCH_NAME"
+        if [[ "$BRANCH_NAME" != "development" && "$BRANCH_NAME" != "main" ]]; then
+          echo "ERROR: Branch '$BRANCH_NAME' is not development or main - aborting"
+          exit 1
+        fi
+
+      # -- Read config from secondary source (config-driven Dockerfile selection) --
+      - |
+        INFRA_DIR="$CODEBUILD_SRC_DIR_INFRA_IMAGES"
+        APP_KEY="app-$SERVICE_NAME"
+        TEMPLATE_NAME=$(yq e ".apps.$APP_KEY.template" "$INFRA_DIR/config.yml")
+        TEMPLATE_VERSION=$(yq e ".apps.$APP_KEY.template_version" "$INFRA_DIR/config.yml")
+        TEMPLATE_PATH=$(yq e ".templates.$TEMPLATE_NAME" "$INFRA_DIR/config.yml")
+        DOCKERFILE_PATH="$TEMPLATE_PATH/$TEMPLATE_VERSION.Dockerfile"
+        BASE_NAME=$(yq e ".apps.$APP_KEY.base" "$INFRA_DIR/config.yml")
+        BASE_VERSION=$(yq e ".base_images.$BASE_NAME.version" "$INFRA_DIR/config.yml")
+        export DOCKERFILE="$INFRA_DIR/$DOCKERFILE_PATH"
+        export BASE_IMAGE="$REGISTRY_SHARED/base-$BASE_NAME:$BASE_VERSION"
+        echo "Template: $TEMPLATE_NAME ($TEMPLATE_VERSION)"
+        echo "Dockerfile: $DOCKERFILE"
+        echo "Base image: $BASE_IMAGE"
+        if [[ ! -f "$DOCKERFILE" ]]; then
+          echo "ERROR: Dockerfile not found at $DOCKERFILE"
+          exit 1
+        fi
+
+      # -- Version tag (dev = branch name, prod = package.json version) --
+      - |
+        cd "$CODEBUILD_SRC_DIR"
+        case "$BRANCH_NAME" in
+          "development") VERSION_TAG=development ;;
+          "main")        VERSION_TAG=$(jq -r '.version' package.json) ;;
+          *)             VERSION_TAG=$(git rev-parse --short HEAD) ;;
+        esac
+        export VERSION_TAG
+        export IMAGE_AND_TAG="$SERVICE_NAME:$VERSION_TAG"
+        echo "Image tag: $IMAGE_AND_TAG"
+
+      # -- Select target account --
+      - |
+        if [[ "$BRANCH_NAME" == "main" ]]; then
+          TARGET_ROLE_ARN=$PROD_PUSH_ROLE
+          TARGET_REGISTRY=$REGISTRY_PROD
+          echo "Target: PROD"
+        else
+          TARGET_ROLE_ARN=$DEV_PUSH_ROLE
+          TARGET_REGISTRY=$REGISTRY_DEV
+          echo "Target: DEV"
+        fi
+
+      # -- Save original creds (needed for shared ECR login) --
+      - |
+        ORIG_AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}"
+        ORIG_AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}"
+        ORIG_AWS_SESSION_TOKEN="${AWS_SESSION_TOKEN:-}"
+        ORIG_AWS_REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
+
+      # -- Assume target role for cross-account ECR push --
+      - |
+        echo "Assuming $TARGET_ROLE_ARN"
+        CREDS=$(aws sts assume-role \
+          --role-arn "$TARGET_ROLE_ARN" \
+          --role-session-name push-image \
+          --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+          --output text 2>&1) || {
+            echo "sts:AssumeRole failed -> $CREDS"
+            exit 1
+          }
+        read AK SK TK <<<"$CREDS"
+        export AWS_ACCESS_KEY_ID=$AK
+        export AWS_SECRET_ACCESS_KEY=$SK
+        export AWS_SESSION_TOKEN=$TK
+        export AWS_REGION=${AWS_DEFAULT_REGION:-us-east-1}
+
+      # -- ECR logins (target + shared for base images) --
+      - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$TARGET_REGISTRY"
+      - |
+        AWS_ACCESS_KEY_ID="$ORIG_AWS_ACCESS_KEY_ID" \
+        AWS_SECRET_ACCESS_KEY="$ORIG_AWS_SECRET_ACCESS_KEY" \
+        AWS_SESSION_TOKEN="$ORIG_AWS_SESSION_TOKEN" \
+        AWS_REGION="$ORIG_AWS_REGION" \
+        aws ecr get-login-password --region "$ORIG_AWS_REGION" | \
+        docker login --username AWS --password-stdin "$REGISTRY_SHARED"
+
+      # -- Build args --
+      - |
+        BUILD_ARGS="--build-arg BASE_IMAGE=$BASE_IMAGE"
+        BUILD_ARGS="$BUILD_ARGS --build-arg NPM_TOKEN=${NPM_TOKEN:-}"
+        # Add any additional build args your apps need:
+        # [[ -n "${MY_BUILD_ARG:-}" ]] && BUILD_ARGS="$BUILD_ARGS --build-arg MY_BUILD_ARG=$MY_BUILD_ARG"
+        echo "Build args configured"
+
+  build:
+    commands:
+      - echo "Building $IMAGE_AND_TAG"
+      - |
+        cd "$CODEBUILD_SRC_DIR"
+        docker build \
+          --no-cache \
+          -f "$DOCKERFILE" \
+          $BUILD_ARGS \
+          -t "$IMAGE_AND_TAG" .
+
+  post_build:
+    commands:
+      # -- Push image to ECR --
+      - docker tag "$IMAGE_AND_TAG" "$TARGET_REGISTRY/$IMAGE_AND_TAG"
+      - docker push "$TARGET_REGISTRY/$IMAGE_AND_TAG"
+      - echo "Pushed $TARGET_REGISTRY/$IMAGE_AND_TAG"
+
+      # -- Restore original creds for Secrets Manager access --
+      - |
+        export AWS_ACCESS_KEY_ID="$ORIG_AWS_ACCESS_KEY_ID"
+        export AWS_SECRET_ACCESS_KEY="$ORIG_AWS_SECRET_ACCESS_KEY"
+        export AWS_SESSION_TOKEN="$ORIG_AWS_SESSION_TOKEN"
+        export AWS_REGION="$ORIG_AWS_REGION"
+
+      # -- Generate GitHub App installation token --
+      - |
+        GITHUB_APP_SECRET=$(aws secretsmanager get-secret-value \
+          --secret-id codebuild/github-app \
+          --query SecretString --output text)
+        APP_ID=$(echo "$GITHUB_APP_SECRET" | jq -r '.appId')
+        PRIVATE_KEY=$(echo "$GITHUB_APP_SECRET" | jq -r '.privateKey')
+
+        NOW=$(date +%s)
+        IAT=$((NOW - 60))
+        EXP=$((NOW + 600))
+        HEADER=$(echo -n '{"alg":"RS256","typ":"JWT"}' | openssl base64 -e | tr -d '=' | tr '/+' '_-' | tr -d '\n')
+        PAYLOAD=$(echo -n "{\"iat\":$IAT,\"exp\":$EXP,\"iss\":$APP_ID}" | openssl base64 -e | tr -d '=' | tr '/+' '_-' | tr -d '\n')
+        SIGNATURE=$(echo -n "$HEADER.$PAYLOAD" | openssl dgst -sha256 -sign <(echo "$PRIVATE_KEY") | openssl base64 -e | tr -d '=' | tr '/+' '_-' | tr -d '\n')
+        JWT="$HEADER.$PAYLOAD.$SIGNATURE"
+
+        INSTALL_ID=$(curl -s \
+          -H "Authorization: Bearer $JWT" \
+          -H "Accept: application/vnd.github+json" \
+          "https://api.github.com/app/installations" \
+          | jq -r '.[0].id')
+        if [[ -z "$INSTALL_ID" || "$INSTALL_ID" == "null" ]]; then
+          echo "ERROR: Could not find GitHub App installation"
+          exit 1
+        fi
+
+        TOKEN_RESPONSE=$(curl -s -X POST \
+          -H "Authorization: Bearer $JWT" \
+          -H "Accept: application/vnd.github+json" \
+          -d '{"repositories":["gitops-deploy"],"permissions":{"contents":"write","pull_requests":"write"}}' \
+          "https://api.github.com/app/installations/$INSTALL_ID/access_tokens")
+        GH_TOKEN=$(echo "$TOKEN_RESPONSE" | jq -r '.token')
+        if [[ -z "$GH_TOKEN" || "$GH_TOKEN" == "null" ]]; then
+          echo "ERROR: Failed to get GitHub token"
+          echo "$TOKEN_RESPONSE" | jq .
+          exit 1
+        fi
+        export GH_TOKEN
+
+      # -- Clone gitops repo, update values, and push --
+      - |
+        set -euo pipefail
+        cd /tmp
+
+        # Clone with retry (transient GitHub API failures)
+        for attempt in 1 2 3; do
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_ORG}/gitops-deploy.git" && break
+          echo "Clone attempt $attempt failed, retrying in ${attempt}s..."
+          rm -rf gitops-deploy
+          sleep "$attempt"
+        done
+        [[ -d gitops-deploy ]] || { echo "ERROR: Failed to clone gitops-deploy after 3 attempts"; exit 1; }
+
+        cd gitops-deploy
+        git config user.email "codebuild@example.com"
+        git config user.name "CodeBuild"
+        DATE=$(date +%s%N)
+        COMPONENT="$SERVICE_NAME"
+
+        if [[ "$BRANCH_NAME" == "development" ]]; then
+          ENV=dev
+        else
+          ENV=prod
+        fi
+
+        # Map component to values file path and yaml root key
+        # Customize this for your Helm chart structure
+        VALUES_PATH="${ENV}/${COMPONENT}/values.yaml"
+        YAML_KEY="$COMPONENT"
+
+        # Retry helper for git push
+        git_push_retry() {
+          local max_attempts=3
+          for attempt in $(seq 1 $max_attempts); do
+            if git push "$@" 2>&1; then
+              return 0
+            fi
+            echo "Push attempt $attempt/$max_attempts failed, retrying in ${attempt}s..."
+            sleep "$attempt"
+          done
+          echo "ERROR: git push failed after $max_attempts attempts"
+          return 1
+        }
+
+        if [[ "$ENV" == "dev" ]]; then
+          # Dev: update deployment timestamp (image tag is always "development")
+          # This triggers ArgoCD to roll pods even though the tag hasn't changed
+          yq -i ".${YAML_KEY}.podAnnotations.deployment = \"${DATE}\"" "$VALUES_PATH"
+          git add "$VALUES_PATH"
+          git commit -m "deploy/${ENV}/codebuild/${DATE} ${COMPONENT}"
+          git_push_retry -f
+          echo "Dev deploy complete: $COMPONENT"
+
+        elif [[ "$ENV" == "prod" ]]; then
+          # Prod: create branch, update image tag, create PR for review
+          git checkout -b "deploy/${ENV}/codebuild/${DATE}"
+
+          yq -i ".${YAML_KEY}.image.tag = \"${VERSION_TAG}\"" "$VALUES_PATH"
+          git add "$VALUES_PATH"
+          git commit -m "deploy/${ENV}/${COMPONENT}/${VERSION_TAG}"
+
+          git_push_retry --set-upstream origin "deploy/${ENV}/codebuild/${DATE}"
+
+          # Create PR via GitHub API (more reliable than gh CLI)
+          PR_RESPONSE=$(curl -s -X POST \
+            -H "Authorization: token ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/${GITHUB_ORG}/gitops-deploy/pulls" \
+            -d "{\"title\":\"Deploy ${COMPONENT}:${VERSION_TAG} to production\",\"body\":\"Automated deployment of ${COMPONENT}:${VERSION_TAG} triggered by CodeBuild.\",\"head\":\"deploy/${ENV}/codebuild/${DATE}\",\"base\":\"main\"}")
+          PR_NUMBER=$(echo "$PR_RESPONSE" | jq -r '.number')
+          if [[ -z "$PR_NUMBER" || "$PR_NUMBER" == "null" ]]; then
+            echo "ERROR: Failed to create PR"
+            echo "$PR_RESPONSE" | jq .
+            exit 1
+          fi
+          echo "PR #${PR_NUMBER} created"
+
+          # Add label (non-fatal)
+          curl -s -X POST \
+            -H "Authorization: token ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/${GITHUB_ORG}/gitops-deploy/issues/${PR_NUMBER}/labels" \
+            -d '{"labels":["production"]}' > /dev/null || echo "Warning: failed to add label"
+
+          # Request team reviewers (non-fatal)
+          curl -s -X POST \
+            -H "Authorization: token ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/${GITHUB_ORG}/gitops-deploy/pulls/${PR_NUMBER}/requested_reviewers" \
+            -d '{"team_reviewers":["devops"]}' > /dev/null || echo "Warning: failed to request reviewers"
+
+          echo "Prod deploy PR created: $COMPONENT:$VERSION_TAG (#${PR_NUMBER})"
+        fi
+
+artifacts:
+  files: []
